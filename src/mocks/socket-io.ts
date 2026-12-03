@@ -78,8 +78,19 @@ export function emitNftUpdated(event: NftUpdatedEvent): void {
   });
 }
 
-export function emitOrderUpdated(order: Order): void {
-  const eventId = crypto.randomUUID();
+export function emitOrderUpdated(
+  order: Order,
+  eventId: string = crypto.randomUUID(),
+): OrderUpdatedEvent {
+  const event: OrderUpdatedEvent = {
+    eventId,
+    resourceId: order.id,
+    version: order.version,
+    occurredAt: order.updatedAt,
+    sessionId: "",
+    userId: order.userId,
+    order: structuredClone(order),
+  };
 
   socketLink.clients.forEach((client) => {
     if (!readyClients.has(client.id)) return;
@@ -99,20 +110,15 @@ export function emitOrderUpdated(order: Order): void {
       return;
     }
 
-    const event: OrderUpdatedEvent = {
-      eventId,
-      resourceId: order.id,
-      version: order.version,
-      occurredAt: order.updatedAt,
-
+    const clientEvent: OrderUpdatedEvent = {
+      ...event,
       sessionId: client.id,
-
-      userId: order.userId,
-      order: structuredClone(order),
     };
 
-    client.send(encodeEvent("order.updated", event));
+    client.send(encodeEvent("order.updated", clientEvent));
   });
+
+  return event;
 }
 
 export const realtimeHandlers = [

@@ -1,4 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { AxiosError } from "axios";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 
@@ -12,16 +13,19 @@ import type {
   ApiErrorResponse,
   CartResponse,
   Network,
+  NftResponse,
   Order,
   QuoteResponse,
 } from "@/contracts/api";
 
 import { useCart } from "@/hooks/use-cart";
+import { nftKeys } from "@/hooks/use-nfts";
 import { useQuote } from "@/hooks/use-quote";
 import { useWallets } from "@/hooks/use-wallets";
 import { useSubmitOrder } from "@/hooks/use-submit-order";
 
-import { getApiErrorMessage } from "@/lib/api-client";
+import { api, getApiErrorMessage } from "@/lib/api-client";
+import { preferNewestNft } from "@/lib/realtime-snapshots";
 import { useSession, getSession } from "@/lib/session";
 import { getFieldErrors } from "@/lib/api-errors";
 
@@ -146,6 +150,15 @@ function CheckoutContent({
     null,
   );
 
+  const [approvedNftVersions, setApprovedNftVersions] = useState<
+    Record<string, number>
+  >({});
+
+  const [reviewedNftBaseline, setReviewedNftBaseline] = useState<{
+    key: string;
+    versions: Record<string, number>;
+  } | null>(null);
+
   const [unresolvedAttempt, setUnresolvedAttempt] =
     useState<PendingOrder | null>(() => readPendingOrder(userId));
 
@@ -159,6 +172,67 @@ function CheckoutContent({
 
   const wallets = useWallets(userId);
   const quote = useQuote(userId, cart, network, couponCode);
+
+  const nftIds = [...new Set(cart.items.map((item) => item.nftId))];
+
+  useQueries({
+    queries: nftIds.map((nftId) => ({
+      queryKey: [...nftKeys.scope(userId), "detail", nftId] as const,
+
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        const { data } = await api.get<NftResponse>(
+          `/nfts/${encodeURIComponent(nftId)}`,
+          { signal },
+        );
+
+        return {
+          nft: preferNewestNft(data.nft),
+        };
+      },
+    })),
+  });
+
+  const queryClient = useQueryClient();
+
+  function getCurrentNftVersions() {
+    return Object.fromEntries(
+      nftIds.flatMap((nftId) => {
+        const cached = queryClient.getQueryData<NftResponse>([
+          ...nftKeys.scope(userId),
+          "detail",
+          nftId,
+        ]);
+
+        return cached?.nft ? [[nftId, cached.nft.version]] : [];
+      }),
+    );
+  }
+
+  function nftVersionsChanged(
+    previous: Record<string, number>,
+    current: Record<string, number>,
+  ) {
+    return nftIds.some((nftId) => previous[nftId] !== current[nftId]);
+  }
+
+  const currentNftVersions = getCurrentNftVersions();
+
+  const nftBaselineKey = [cart.id, cart.version, ...nftIds].join(":");
+
+  const allNftVersionsLoaded =
+    nftIds.length > 0 &&
+    nftIds.every((nftId) => currentNftVersions[nftId] !== undefined);
+
+  if (allNftVersionsLoaded && reviewedNftBaseline?.key !== nftBaselineKey) {
+    setReviewedNftBaseline({
+      key: nftBaselineKey,
+      versions: currentNftVersions,
+    });
+  }
+
+  const hasNftChangesSinceReview =
+    reviewedNftBaseline?.key === nftBaselineKey &&
+    nftVersionsChanged(reviewedNftBaseline.versions, currentNftVersions);
 
   const availableWallets =
     wallets.data?.items.filter((wallet) => wallet.network === network) ?? [];
@@ -231,10 +305,22 @@ function CheckoutContent({
     setReviewing(true);
 
     try {
+      const versionsBeforeReview = getCurrentNftVersions();
+
       const previous = quote.data;
 
-      // Uma nova requisição, sem confiar somente no cache.
       const result = await quote.refetch();
+
+      const versionsAfterReview = getCurrentNftVersions();
+
+      if (nftVersionsChanged(versionsBeforeReview, versionsAfterReview)) {
+        setApprovedQuote(null);
+        setApprovedNftVersions({});
+        setReviewMessage(
+          "Um item foi atualizado durante a revisão. Confira a cotação e revise a compra novamente.",
+        );
+        return;
+      }
 
       if (result.isError || !result.data) {
         setReviewError(getApiErrorMessage(result.error));
@@ -258,7 +344,14 @@ function CheckoutContent({
         return;
       }
 
+      setReviewedNftBaseline({
+        key: nftBaselineKey,
+        versions: versionsAfterReview,
+      });
+
       setApprovedQuote(result.data);
+
+      setApprovedNftVersions(versionsAfterReview);
 
       setReviewMessage(
         "Cotação revalidada. Confira os valores e confirme o pagamento.",
@@ -364,7 +457,8 @@ function CheckoutContent({
       confirmationLock.current ||
       controlsLocked ||
       quote.isFetching ||
-      !approvedQuote
+      !approvedQuote ||
+      hasNftChangesSinceReview
     ) {
       return;
     }
@@ -386,6 +480,19 @@ function CheckoutContent({
 
     try {
       const result = await quote.refetch();
+
+      const versionsAfterConfirmationReview = getCurrentNftVersions();
+
+      if (
+        nftVersionsChanged(approvedNftVersions, versionsAfterConfirmationReview)
+      ) {
+        setApprovedQuote(null);
+        setApprovedNftVersions({});
+        setReviewMessage(
+          "O preço ou a disponibilidade de um item mudou. Revise a compra novamente antes de confirmar.",
+        );
+        return;
+      }
 
       if (result.isError || !result.data) {
         setApprovedQuote(null);
@@ -668,6 +775,7 @@ function CheckoutContent({
               disabled={
                 controlsLocked ||
                 quote.isFetching ||
+                hasNftChangesSinceReview ||
                 !selectedWallet ||
                 !isConnected
               }
@@ -705,6 +813,13 @@ function CheckoutContent({
                   : "Verificar a mesma tentativa"}
               </button>
             </div>
+          )}
+
+          {hasNftChangesSinceReview && (
+            <p role="alert" className="mt-4 text-sm text-destructive">
+              O preço ou a disponibilidade de um item do carrinho mudou. Confira
+              a cotação atualizada e revalide a compra antes de continuar.
+            </p>
           )}
 
           {reviewMessage && (

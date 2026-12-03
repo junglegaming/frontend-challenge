@@ -9,10 +9,18 @@ import {
   type ScenarioName,
 } from "./scenario";
 
-import type { NftUpdatedEvent } from "@/contracts/api";
+import type {
+  NftUpdatedEvent,
+  Order,
+  OrderUpdatedEvent,
+} from "@/contracts/api";
 import type { RealtimeSocket } from "@/lib/realtime-client";
 import { toNft } from "./mappers";
-import { disconnectMockRealtimeClients, emitNftUpdated } from "./socket-io";
+import {
+  disconnectMockRealtimeClients,
+  emitNftUpdated,
+  emitOrderUpdated,
+} from "./socket-io";
 import { getApiAccessToken } from "@/lib/api-client";
 import { onSessionEnd } from "@/lib/session";
 
@@ -26,6 +34,7 @@ interface UpdateNftEditionInput {
 let probeSocket: RealtimeSocket | null = null;
 
 const publishedNftEvents = new Map<string, NftUpdatedEvent>();
+const publishedOrderEvents = new Map<string, OrderUpdatedEvent>();
 
 function updateNftEdition(input: UpdateNftEditionInput): NftUpdatedEvent {
   const nft = db().nfts.find((item) => item.id === input.nftId);
@@ -101,9 +110,53 @@ function updateNftEdition(input: UpdateNftEditionInput): NftUpdatedEvent {
 
   return event;
 }
+
+function publishOrderEvent(order: Order, eventId?: string): OrderUpdatedEvent {
+  const event = emitOrderUpdated(order, eventId);
+
+  publishedOrderEvents.set(event.eventId, event);
+
+  console.info("[realtime:mock] order.updated emitido:", event);
+
+  return event;
+}
+
+interface EmitOrderUpdateInput {
+  orderId: string;
+  status: Order["status"];
+  version: number;
+}
+
+function emitOrderUpdate(input: EmitOrderUpdateInput): OrderUpdatedEvent {
+  const storedOrder = db().orders.find((order) => order.id === input.orderId);
+
+  if (!storedOrder) {
+    throw new Error("Pedido não encontrado.");
+  }
+
+  if (
+    !Number.isSafeInteger(input.version) ||
+    input.version <= storedOrder.version
+  ) {
+    throw new Error(
+      "A versão do evento deve ser superior à versão persistida.",
+    );
+  }
+
+  const simulatedOrder: Order = {
+    ...structuredClone(storedOrder),
+    status: input.status,
+    version: input.version,
+    updatedAt: new Date().toISOString(),
+  };
+
+  return publishOrderEvent(simulatedOrder);
+}
 declare global {
   interface Window {
     mocks?: {
+      emitOrderUpdate: (input: EmitOrderUpdateInput) => OrderUpdatedEvent;
+      replayOrderEvent: (eventId: string) => void;
       reset: (reload?: boolean) => Promise<void>;
       scenario: () => ScenarioName;
       scenarios: readonly ScenarioName[];
@@ -124,6 +177,7 @@ export async function startMocks(): Promise<void> {
     reset: async (reload = true) => {
       clearScenario();
       publishedNftEvents.clear();
+      publishedOrderEvents.clear();
       await resetMockDb();
       if (reload) window.location.reload();
     },
@@ -192,6 +246,23 @@ export async function startMocks(): Promise<void> {
 
       console.info(
         "[realtime:mock] Evento reproduzido:",
+        event.eventId,
+        event.version,
+      );
+    },
+    emitOrderUpdate,
+
+    replayOrderEvent: (eventId) => {
+      const event = publishedOrderEvents.get(eventId);
+
+      if (!event) {
+        throw new Error("Evento de pedido não encontrado.");
+      }
+
+      emitOrderUpdated(event.order, event.eventId);
+
+      console.info(
+        "[realtime:mock] Evento de pedido reproduzido:",
         event.eventId,
         event.version,
       );

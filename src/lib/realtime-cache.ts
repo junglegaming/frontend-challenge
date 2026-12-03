@@ -138,6 +138,12 @@ export function applyOrderUpdated(
   const previous = queryClient.getQueryData<typeof event.order>(key);
 
   if (previous?.status === "confirmed" || previous?.status === "rejected") {
+    console.info(
+      "[realtime] Evento de pedido ignorado: pedido já está em estado final:",
+      event.resourceId,
+      event.version,
+    );
+
     return;
   }
 
